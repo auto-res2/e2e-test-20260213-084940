@@ -1,0 +1,58 @@
+run_id: proposed-qwen3-4b-gsm8k
+method: C2F-CoT (Calibrated Counterfactual Falsification CoT)
+model:
+  name: Qwen3-4B
+  dtype: bfloat16
+  device: cuda
+  inference_only: true
+dataset:
+  name: openai/gsm8k
+  subset: main
+  split:
+    calibration: train
+    evaluation: test
+  calibration_size: 200
+  evaluation_size: 200
+  preprocessing:
+    max_length: 512
+    answer_normalization: gsm8k_last_number
+training:
+  learning_rate: 1e-4
+  batch_size: 1
+  epochs: 1
+  optimizer: adamw
+  warmup_steps: 0
+  gradient_accumulation_steps: 1
+  inference_only: true
+  decoding:
+    do_sample: false
+    max_new_tokens_cot: 192
+    max_new_tokens_blind: 32
+optuna:
+  n_trials: 20
+  search_spaces:
+    - param_name: tau_skepticism_gate
+      distribution_type: uniform
+      low: 0.45
+      high: 0.75
+    - param_name: calibration_set_size_M
+      distribution_type: categorical
+      choices: [50, 100, 200, 400]
+    - param_name: logreg_C
+      distribution_type: loguniform
+      low: 0.05
+      high: 20.0
+    - param_name: max_new_tokens_cot
+      distribution_type: categorical
+      choices: [128, 192, 256]
+metrics:
+  primary: accuracy
+  secondary:
+    - harmful_overwrite_rate
+    - disagreement_rate
+    - brier_score
+    - expected_calibration_error
+    - selective_risk_at_coverage
+runner:
+  labels: [self-hosted, gpu-runner]
+  hardware: NVIDIA H200

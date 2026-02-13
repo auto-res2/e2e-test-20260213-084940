@@ -1,0 +1,47 @@
+run_id: comparative-1-qwen3-4b-gsm8k
+method: BCF-CoT (Blind-compare + single-view uncalibrated verifier)
+model:
+  name: Qwen3-4B
+  dtype: bfloat16
+  device: cuda
+  inference_only: true
+dataset:
+  name: openai/gsm8k
+  subset: main
+  split:
+    calibration: train
+    evaluation: test
+  calibration_size: 200
+  evaluation_size: 200
+  preprocessing:
+    max_length: 512
+    answer_normalization: gsm8k_last_number
+training:
+  learning_rate: 1e-4
+  batch_size: 1
+  epochs: 1
+  optimizer: adamw
+  warmup_steps: 0
+  gradient_accumulation_steps: 1
+  inference_only: true
+  decoding:
+    do_sample: false
+    max_new_tokens_cot: 192
+    max_new_tokens_blind: 32
+optuna:
+  n_trials: 20
+  search_spaces:
+    - param_name: max_new_tokens_cot
+      distribution_type: categorical
+      choices: [128, 192, 256]
+    - param_name: selection_temperature_unused
+      distribution_type: categorical
+      choices: [greedy_only]
+metrics:
+  primary: accuracy
+  secondary:
+    - harmful_overwrite_rate
+    - disagreement_rate
+runner:
+  labels: [self-hosted, gpu-runner]
+  hardware: NVIDIA H200
