@@ -931,5 +931,116 @@
     "experimental_code": "import re, math\nimport numpy as np\nimport torch\nfrom datasets import load_dataset\nfrom transformers import AutoTokenizer, AutoModelForSeq2SeqLM\n\n# Optional but convenient for calibration\nfrom sklearn.linear_model import LogisticRegression\n\nMODEL_NAME = \"google/flan-t5-small\"\nDEVICE = \"cuda\" if torch.cuda.is_available() else \"cpu\"\n\ntok = AutoTokenizer.from_pretrained(MODEL_NAME)\nmodel = AutoModelForSeq2SeqLM.from_pretrained(MODEL_NAME).to(DEVICE)\nmodel.eval()\n\n@torch.no_grad()\ndef generate(prompt, max_new_tokens=64):\n    inp = tok(prompt, return_tensors=\"pt\", truncation=True).to(DEVICE)\n    out = model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False)\n    return tok.decode(out[0], skip_special_tokens=True)\n\n\ndef extract_last_number(s: str):\n    nums = re.findall(r\"-?\\d[\\d,]*\", s)\n    if not nums:\n        return None\n    return nums[-1].replace(\",\", \"\")\n\n\ndef normalize_gsm8k_answer(ans: str):\n    m = re.search(r\"####\\s*(-?\\d[\\d,]*)\", ans)\n    if m:\n        return m.group(1).replace(\",\", \"\")\n    return extract_last_number(ans)\n\n\n@torch.no_grad()\ndef seq_logprob(prompt: str, completion: str) -> float:\n    \"\"\"Log P(completion | prompt) under seq2seq teacher forcing.\"\"\"\n    inp = tok(prompt, return_tensors=\"pt\", truncation=True).to(DEVICE)\n    lab = tok(completion, return_tensors=\"pt\", add_special_tokens=True).input_ids.to(DEVICE)\n    labels = lab.clone()\n    labels[labels == tok.pad_token_id] = -100\n    out = model(**inp, labels=labels)\n    n_tokens = (labels != -100).sum().item()\n    return float(-out.loss.item() * max(n_tokens, 1))\n\n\ndef margin_yes_no(prompt: str) -> float:\n    \"\"\"m = log p('yes') - log p('no')\"\"\"\n    lp_yes = seq_logprob(prompt, \"yes\")\n    lp_no = seq_logprob(prompt, \"no\")\n    return lp_yes - lp_no\n\n\ndef zero_shot(q: str):\n    return extract_last_number(generate(f\"Q: {q}\\nA:\", max_new_tokens=32))\n\n\ndef zero_shot_cot(q: str):\n    p1 = f\"Q: {q}\\nA: Let's think step by step.\"\n    z = generate(p1, max_new_tokens=192)\n    p2 = f\"Q: {q}\\nA: {z}\\nTherefore, the answer (arabic numerals) is\"\n    a = extract_last_number(generate(p2, max_new_tokens=16))\n    return a, z\n\n\ndef pc_cot(q: str):\n    a2, z = zero_shot_cot(q)\n    p3 = (\n        \"You are checking a solution. Recompute quickly. Output ONLY the final number.\\n\"\n        f\"Problem: {q}\\nProposed reasoning: {z}\\n\"\n    )\n    a3 = extract_last_number(generate(p3, max_new_tokens=16))\n    return a3 if a3 is not None else a2\n\n\ndef verifier_features(q: str, a: str):\n    # Counterfactual, rationale-free prompts\n    p_correct = (\n        \"You are a strict verifier. Reply with exactly 'yes' or 'no'.\\n\"\n        f\"Problem: {q}\\nProposed answer: {a}\\n\"\n        \"Is the proposed answer correct?\"\n    )\n    p_violate = (\n        \"You are a strict verifier. Reply with exactly 'yes' or 'no'.\\n\"\n        f\"Problem: {q}\\nProposed answer: {a}\\n\"\n        \"Does the proposed answer violate any constraint in the problem?\"\n    )\n    m_correct = margin_yes_no(p_correct)\n    m_violate = margin_yes_no(p_violate)\n    # Higher m_correct -> more likely correct; higher m_violate -> more likely violation (i.e., incorrect)\n    return np.array([m_correct, -m_violate], dtype=np.float32)\n\n\ndef build_calibrator(cal_ds, M=200):\n    X, y = [], []\n    for ex in cal_ds.select(range(M)):\n        q = ex[\"question\"]\n        gold = normalize_gsm8k_answer(ex[\"answer\"])\n        # Create two candidates to calibrate across realistic proposal distribution\n        a_cot, _ = zero_shot_cot(q)\n        a_blind = extract_last_number(generate(\n            \"Solve quickly. Output ONLY the final number.\\n\" + f\"Problem: {q}\",\n            max_new_tokens=32\n        ))\n        for a in [a_cot, a_blind]:\n            if a is None or gold is None:\n                continue\n            X.append(verifier_features(q, a))\n            y.append(1 if a == gold else 0)\n    if len(set(y)) < 2:\n        # Fallback: identity-like calibrator\n        clf = None\n    else:\n        clf = LogisticRegression(solver=\"liblinear\")\n        clf.fit(np.stack(X), np.array(y))\n    return clf\n\n\ndef calibrated_prob(clf, feats: np.ndarray) -> float:\n    if clf is None:\n        # Uncalibrated fallback: sigmoid of first feature\n        return float(1.0 / (1.0 + math.exp(-float(feats[0]))))\n    return float(clf.predict_proba(feats.reshape(1, -1))[0, 1])\n\n\ndef c2f_cot(q: str, clf, tau=None):\n    a_cot, _ = zero_shot_cot(q)\n    a_blind = extract_last_number(generate(\n        \"Solve quickly. Output ONLY the final number.\\n\" + f\"Problem: {q}\",\n        max_new_tokens=32\n    ))\n\n    if a_cot is None:\n        return a_blind\n    if a_blind is None:\n        return a_cot\n    if a_cot == a_blind:\n        return a_cot\n\n    p_cot = calibrated_prob(clf, verifier_features(q, a_cot))\n    p_blind = calibrated_prob(clf, verifier_features(q, a_blind))\n\n    if tau is not None and max(p_cot, p_blind) < tau:\n        # skepticism gate: avoid overwriting when verifier is unsure\n        return a_cot\n\n    return a_cot if p_cot >= p_blind else a_blind\n\n\ndef eval_method(ds, fn, N=200):\n    correct = 0\n    for ex in ds.select(range(N)):\n        q = ex[\"question\"]\n        gold = normalize_gsm8k_answer(ex[\"answer\"])\n        pred = fn(q)\n        if pred is not None and gold is not None and pred == gold:\n            correct += 1\n    return correct / N\n\n\nif __name__ == \"__main__\":\n    gsm_train = load_dataset(\"gsm8k\", \"main\", split=\"train\")\n    gsm_test = load_dataset(\"gsm8k\", \"main\", split=\"test\")\n\n    clf = build_calibrator(gsm_train, M=200)\n\n    N = 200\n    acc_zs = eval_method(gsm_test, zero_shot, N=N)\n    acc_cot = eval_method(gsm_test, lambda q: zero_shot_cot(q)[0], N=N)\n    acc_pc = eval_method(gsm_test, pc_cot, N=N)\n    acc_c2f = eval_method(gsm_test, lambda q: c2f_cot(q, clf, tau=0.55), N=N)\n\n    print({\"N\": N, \"zero_shot\": acc_zs, \"zero_shot_cot\": acc_cot, \"pc_cot\": acc_pc, \"c2f_cot\": acc_c2f})\n",
     "expected_result": "On GSM8K (N=200) with `flan-t5-small`, absolute performance remains low, but C2F-CoT should yield *more reliable selection* than uncalibrated verification.\n\n**Predicted accuracy (mean):**\n- Zero-shot: 0.10–0.16\n- Zero-shot-CoT: 0.12–0.20\n- PC-CoT: 0.14–0.22 (occasionally harmful overwrites)\n- BCF-CoT (uncalibrated, if included): 0.17–0.26\n- **C2F-CoT (calibrated multi-view): 0.19–0.29**\n\n**Predicted mechanism-level effects:**\n- Harmful overwrite rate (when a_cot is correct but method switches to wrong) should drop by ~20–40% relative to PC-CoT and by ~10–25% relative to uncalibrated BCF-CoT, due to calibration + violation-view.\n- Verifier calibration improves: lower Brier score on candidate correctness (secondary), and a clearer monotonic relationship between \\(\\hat{P}(correct)\\) and empirical accuracy.\n\nHigher is better for accuracy.",
     "expected_conclusion": "C2F-CoT strengthens the human-inspired “re-solve independently, then try to falsify” loop by addressing a key missing piece: *verifier miscalibration and acquiescence bias*. By (i) keeping verification rationale-free, (ii) probing correctness under counterfactual framings that explicitly seek constraint violations, and (iii) calibrating verifier margins into comparable probabilities, the method reduces harmful overwrites and improves final-answer accuracy without training the language model or using extra models.\n\nAcademically, it turns CoT verification from an ad-hoc prompt into a measurable, calibratable decision system, enabling analysis of error probabilities and safer selection rules. Socially/practically, calibrated skepticism is valuable for educational and decision-support deployments where overconfident wrong checks can be more damaging than no check at all."
+  },
+  "experimental_design": {
+    "experiment_summary": "Task: solve grade-school math word problems by outputting the final numeric answer, and use a verifier loop to decide which of multiple independently-generated candidate answers to return.\n\nPurpose: demonstrate that Calibrated Counterfactual Falsification CoT (C2F-CoT)—an inference-only algorithm—improves final answer accuracy and reduces “harmful overwrites” compared to a standard uncalibrated solve→check pipeline by (i) generating independent candidates (CoT vs. blind re-solve), (ii) scoring candidates with two rationale-free counterfactual verifier views that encourage falsification (correctness vs. constraint-violation), and (iii) calibrating verifier margins into probabilities interpretable as P(correct).\n\nWorkflow (per question):\n1) CoT solve to produce candidate a_cot.\n2) Blind solve (no rationale shown; fast, answer-only) to produce candidate a_blind.\n3) For each candidate a, compute verifier margins using teacher-forced log-likelihood ratios:\n   - m_correct = log p(\" yes\") − log p(\" no\") for prompt \"Is the proposed answer correct?\"\n   - m_violate = log p(\" yes\") − log p(\" no\") for prompt \"Does it violate any constraint?\"\n   Features = [m_correct, −m_violate].\n4) Calibration: fit a logistic regression (Platt scaling) on a small labeled calibration split to map features → \\hat P(correct).\n5) Selection: if a_cot==a_blind return it; else return argmax_a \\hat P(correct). Optional skepticism gate: if max \\hat P < τ, return a_cot (ablation).\n\nComparison: run the same candidate generation but with a single uncalibrated correctness margin (solve→check) to isolate the benefit of counterfactual multi-view + calibration.\n\nScale to fit Runner (1×H200 140GB VRAM):\n- Use a single 4B-parameter model in bfloat16 on GPU.\n- Small calibration set M=200 GSM8K-train items; evaluation set N=200 GSM8K-test items.\n- Greedy decoding with capped tokens (CoT: 192 new tokens; blind: 32; verifier: no generation—only teacher-forced scoring of \"yes\"/\"no\").\nThis keeps total forward passes and context lengths modest; the H200 is ample, and the experiment is expected to complete within a few hours (typically much less) without any model fine-tuning.",
+    "runner_config": {
+      "runner_label": [
+        "self-hosted",
+        "gpu-runner"
+      ],
+      "description": "NVIDIA H200, VRAM: 140 GB, RAM: 240 GB"
+    },
+    "evaluation_metrics": [
+      {
+        "name": "accuracy",
+        "description": "Correctness criteria: a prediction is correct iff the extracted final numeric answer exactly matches the gold GSM8K answer after normalization (remove commas, take the official GSM8K “#### <number>” if present; otherwise take the last signed integer token in the model output). Non-numeric / missing extraction counts as incorrect.\n\nCalculation method: accuracy = (1/N) * Σ_i 1[pred_i == gold_i].\n\nTask appropriateness: GSM8K is a math word-problem benchmark with a single final numeric target; exact-match on the normalized number is the standard evaluation.\n\nRelevant visualizations: bar chart of accuracy by method with 95% bootstrap confidence intervals; paired-difference histogram (per-example correctness delta) between proposed and baseline."
+      },
+      {
+        "name": "harmful_overwrite_rate",
+        "description": "Correctness criteria: identify cases where the CoT candidate a_cot is correct but the method’s final selection is incorrect.\n\nCalculation method:\n- Let C_i = 1[a_cot_i == gold_i].\n- Let F_i = 1[pred_i == gold_i].\n- HarmfulOverwrite = (Σ_i 1[C_i=1 and F_i=0 and pred_i != a_cot_i]) / (Σ_i 1[C_i=1]).\nIf the denominator is 0, report as NaN and also report the count.\n\nTask appropriateness: directly measures the hypothesized failure mode: verifier-induced overwriting of correct initial solutions.\n\nRelevant visualizations: stacked bar for outcomes conditioned on a_cot correctness (kept-correct, overwritten-to-wrong, overwritten-to-correct, kept-wrong); scatter of verifier probability vs. overwrite events."
+      },
+      {
+        "name": "disagreement_rate",
+        "description": "Correctness criteria: a_cot and a_blind disagree if both are extracted successfully and a_cot != a_blind.\n\nCalculation method: Disagreement = (1/N) * Σ_i 1[a_cot_i is not None and a_blind_i is not None and a_cot_i != a_blind_i].\n\nTask appropriateness: measures how often independent generation produces alternative answers; higher disagreement means the selector is used more often and provides more opportunity to help or harm.\n\nRelevant visualizations: bar chart of disagreement rate; conditional accuracy table (accuracy when agree vs. disagree)."
+      },
+      {
+        "name": "brier_score",
+        "description": "Correctness criteria: evaluates calibration of the verifier-derived probability \\hat P(correct) on candidate proposals.\n\nCalculation method:\n- For each evaluated candidate j (e.g., both candidates per question), obtain probability p_j = \\hat P(correct | features_j).\n- Define label y_j = 1[candidate_answer_j == gold].\n- Brier = (1/J) * Σ_j (p_j − y_j)^2.\nReport on: (a) all candidates, and (b) only on disagreement cases (harder regime).\n\nTask appropriateness: Brier score is a proper scoring rule for probabilistic correctness estimates, matching the hypothesis that calibration enables principled selection/abstention.\n\nRelevant visualizations: reliability diagram (calibration curve) with equal-frequency bins; histogram of predicted probabilities split by y=0/1."
+      },
+      {
+        "name": "expected_calibration_error",
+        "description": "Correctness criteria: measures the gap between predicted probability and empirical accuracy.\n\nCalculation method (equal-frequency bins):\n1) Collect candidate-level pairs (p_j, y_j) as in Brier.\n2) Sort by p_j and partition into B bins of equal size (default B=10).\n3) For each bin b: conf_b = mean(p_j in b), acc_b = mean(y_j in b).\n4) ECE = Σ_b (|b|/J) * |acc_b − conf_b|.\n\nTask appropriateness: directly quantifies miscalibration of the verifier score, which is central to the proposed method.\n\nRelevant visualizations: reliability diagram with diagonal reference; bar plot of |acc_b−conf_b| by bin."
+      },
+      {
+        "name": "selective_risk_at_coverage",
+        "description": "Correctness criteria: for the skepticism-gate ablation, define a selection confidence s_i = max(\\hat P_cot_i, \\hat P_blind_i). The method may abstain (or equivalently fall back to a_cot) when s_i < τ.\n\nCalculation method (risk–coverage curve):\n- For varying thresholds τ in [0,1], define the answered set A(τ) = {i : s_i ≥ τ}.\n- Coverage(τ) = |A(τ)| / N.\n- Risk(τ) = 1 − (1/|A(τ)|) * Σ_{i in A(τ)} 1[pred_i(τ) == gold_i].\nReport also AUC over the risk–coverage curve and the operating point at the chosen τ.\n\nTask appropriateness: selection with calibrated probabilities enables explicit accuracy–coverage tradeoffs; this metric tests whether calibration yields safer selective behavior.\n\nRelevant visualizations: risk–coverage curve; accuracy vs. coverage curve."
+      }
+    ],
+    "models_to_use": [
+      "Qwen3-4B (4B parameters)"
+    ],
+    "datasets_to_use": [
+      "gsm8k (openai/gsm8k, main)"
+    ],
+    "proposed_method": {
+      "method_name": "C2F-CoT (Calibrated Counterfactual Falsification CoT)",
+      "description": "Inference-only solve→verify→select algorithm. Generates two independent candidates (CoT solve and blind re-solve). Verifies each candidate with two complementary, rationale-free counterfactual prompts (correctness and constraint-violation) scored by teacher-forced yes/no log-likelihood margins. Fits a lightweight logistic regression (Platt scaling) on a small labeled calibration split to map margins to \\hat P(correct), then selects the candidate with higher calibrated probability; optional skepticism gate avoids low-confidence overwrites.",
+      "optuna_config": {
+        "enabled": true,
+        "n_trials": 20,
+        "search_spaces": [
+          {
+            "param_name": "tau_skepticism_gate",
+            "distribution_type": "uniform",
+            "low": 0.45,
+            "high": 0.75
+          },
+          {
+            "param_name": "calibration_set_size_M",
+            "distribution_type": "categorical",
+            "choices": [
+              50,
+              100,
+              200,
+              400
+            ]
+          },
+          {
+            "param_name": "logreg_C",
+            "distribution_type": "loguniform",
+            "low": 0.05,
+            "high": 20.0
+          },
+          {
+            "param_name": "max_new_tokens_cot",
+            "distribution_type": "categorical",
+            "choices": [
+              128,
+              192,
+              256
+            ]
+          }
+        ]
+      }
+    },
+    "comparative_methods": [
+      {
+        "method_name": "BCF-CoT (Blind-compare + single-view uncalibrated verifier)",
+        "description": "Ablation baseline that matches candidate generation (CoT solve + blind re-solve) but uses only a single rationale-free correctness prompt scored by uncalibrated yes/no margin m_correct to pick between candidates (choose higher m_correct; no calibration; no violation-view). This isolates the contribution of counterfactual multi-view scoring and probabilistic calibration.",
+        "optuna_config": {
+          "enabled": true,
+          "n_trials": 20,
+          "search_spaces": [
+            {
+              "param_name": "max_new_tokens_cot",
+              "distribution_type": "categorical",
+              "choices": [
+                128,
+                192,
+                256
+              ]
+            },
+            {
+              "param_name": "selection_temperature_unused",
+              "distribution_type": "categorical",
+              "choices": [
+                "greedy_only"
+              ]
+            }
+          ]
+        }
+      }
+    ]
   }
 }
